@@ -1,131 +1,128 @@
 import json
 import os
+import re
 import sqlite3
+
 import feedparser
 from openai import OpenAI
 
-# Path Logic
+MODEL = "gpt-4o-mini"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "automated_news.db")
+ENTRIES_PER_SOURCE = 5
+
+# German domestic politics news sources (RSS feeds)
+SOURCES_GERMANY = {
+    "Tagesschau": "https://www.tagesschau.de/inland/index~rss2.xml",
+    "WELT": "https://www.welt.de/feeds/section/politik/deutschland.rss",
+    "Focus Online": "https://rss.focus.de/politik/deutschland/",
+    "FAZ": "https://www.faz.net/rss/aktuell/politik/inland/",
+    "ZEIT Online": "https://newsfeed.zeit.de/politik/deutschland/index",
+}
+
+SYSTEM_PROMPT = """
+You are the editor-in-chief of a high-circulation tabloid newspaper (like the Daily Mail or The Sun).
+Turn the news items sent by the user into one punchy tabloid article about German domestic politics.
+
+Style rules:
+1. THE HEADLINE: Loud and capitalized, starting with a trigger phrase (e.g., "TAX SHOCK!", "PENSION ALARM!", "BUREAUCRACY MADNESS!").
+2. THE TONE: Short, punchy sentences. No complex sub-clauses.
+3. THE ANGLE: Focus on what the news means for ordinary citizens, especially taxes, pensions, welfare, government performance and cultural debates.
+
+Accuracy rules:
+- Use only facts, names, numbers and quotes that appear in the news items. Never invent anything.
+- Dramatize the wording, not the facts.
+
+Respond only with a JSON object in this format:
+{"title": "SENSATIONAL HEADLINE!", "body": "The punchy tabloid text..."}
+""".strip()
 
 
-# Database Setup
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS articles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            country TEXT,
-            title TEXT,
-            content TEXT,
-            sources TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS articles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                country TEXT,
+                title TEXT,
+                content TEXT,
+                sources TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
 
-# International & Western Politics News Sources (RSS Feeds)
-SOURCES_POLITICS = [
-    "https://nytimes.com",      # NYT Politics
-    "http://bbci.co.uk",                 # BBC Politics
-    "https://reutersagency.com",  # Reuters Politics
-    "https://politico.eu",                                 # Politico Europe
-    "https://theguardian.com"                        # The Guardian Politics
-]
+def strip_html(text):
+    return re.sub(r"<[^>]+>", "", text).strip()
 
 
-def fetch_raw_news(rss_urls):
+def fetch_raw_news(sources):
+    """Returns the latest entries of each feed. Unreachable feeds are skipped."""
     raw_articles = []
-    for url in rss_urls:
+    for name, url in sources.items():
         feed = feedparser.parse(url)
-        # Fetch the 5 most recent entries per source
-        for entry in feed.entries[:5]:  
+        if not feed.entries:
+            print(f"⚠️  No entries from {name} ({feed.get('bozo_exception', 'empty feed')})")
+            continue
+        for entry in feed.entries[:ENTRIES_PER_SOURCE]:
             raw_articles.append({
-                "source": feed.feed.get("title", "Unknown Source"),
-                "title": entry.title,
-                "summary": entry.get("summary", ""),
+                "source": name,
+                "title": entry.get("title", ""),
+                "summary": strip_html(entry.get("summary", "")),
+                "link": entry.get("link", ""),
             })
     return raw_articles
 
 
-# LLM Synthesis in sensationalist Tabloid/Boulevard Style
-def generate_tabloid_news(raw_data_cluster):
-    # BEST PRACTICE: Use environment variables for your API key
-    client = OpenAI (api_key = "7a9bX2mK9pL1vW8zR3qT0yU4iO5nE6mA1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tU1vW2xY3z")
-
-    prompt = f"""
-    You are the ruthless Editor-in-Chief of a high-circulation, sensationalist tabloid newspaper (like the Daily Mail or The Sun). 
-    Your mission: Take these dry, politically correct political news items and turn them into an emotional, explosive mega-outrage for the hardworking taxpayer!
-    
-    Raw political news data:
-    {json.dumps(raw_data_cluster, ensure_ascii=False, indent=2)}
-    
-    Task:
-    Create exactly 1 highly sensationalized headline and a matching, dramatic tabloid article.
-    
-    Rules for the Tabloid Style:
-    1. THE HEADLINE: Loud, brutal, capitalizing aggressive trigger words at the beginning (e.g., "TAX HELL!", "PENSION SHOCK!", "CITIZEN FURY!", "BUREAUCRACY MADNESS!").
-    2. THE TONE: Short, punchy sentences. No complex sub-clauses. Every single word must hit like a punch to the gut. 
-    3. THE TRIGGERS: 
-       - FEAR & ANXIETY: Spark panic about personal wealth, retirement, inflation, and safety on the streets.
-       - ENVY & GREED: Highlight how "the elites up there" grab cash while the hard-working citizen gets left behind. Fuel welfare/benefit debates.
-       - GOVERNMENT FAILURE: Portray politicians as completely out of touch with reality, drowning in infighting, and abandoning everyday people.
-       - ANTI-WOKE & COMMON SENSE: Fire heavy shots against detached gender mandates, cancel culture, and moral lecturing from elitist groups.
-    
-    Respond strictly in JSON format:
-    {{
-      "title": "SENSATIONALIST HIT-HEADLINE!",
-      "body": "The hammering, emotional text in pure tabloid style..."
-    }}
-    """
-
+def generate_tabloid_news(client, raw_articles):
+    """Has the LLM write one tabloid article from all news items."""
+    news_items = [{k: a[k] for k in ("source", "title", "summary")} for a in raw_articles]
     response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        response_format={"type": "json_object"},
-        messages=[{"role": "user", "content": prompt}],
+        model=MODEL,
+        # The news items are sent as their own message, so they cannot override the instructions
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(news_items, ensure_ascii=False, indent=2)},
+        ],
+        response_format={"type": "json_object"},  # Enforces valid JSON
     )
+    result = json.loads(response.choices[0].message.content)
 
-    result = json.loads(response.choices.message.content)
-    return result
-
-
-# Save to Database
-def save_article(country, article_data, sources):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO articles (country, title, content, sources)
-        VALUES (?, ?, ?, ?)
-    """, (
-        country,
-        article_data["title"],
-        article_data["body"],
-        json.dumps(sources)
-    ))
-    conn.commit()
-    conn.close()
+    # Validate the response instead of trusting it blindly
+    if not result.get("title") or not result.get("body"):
+        raise ValueError("The model response is missing a title or body.")
+    return {"title": str(result["title"]), "body": str(result["body"])}
 
 
-# Main Workflow
-if __name__ == "__main__":
+def save_article(country, article, sources):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO articles (country, title, content, sources) VALUES (?, ?, ?, ?)",
+            (country, article["title"], article["body"], json.dumps(sources, ensure_ascii=False)),
+        )
+
+
+def main():
     init_db()
     print("Fetching latest political news...")
-    raw_news = fetch_raw_news(SOURCES_POLITICS)
+    raw_news = fetch_raw_news(SOURCES_GERMANY)
+    if not raw_news:
+        print("No news found in the RSS feeds.")
+        return
 
-    if raw_news:
-        print("Generating tabloid story...")
-        tabloid_article = generate_tabloid_news(raw_news)
+    print(f"Generating tabloid story from {len(raw_news)} news items...")
+    # Reads the API key from the OPENAI_API_KEY environment variable
+    article = generate_tabloid_news(OpenAI(), raw_news)
 
-        sources_list = list(set([item["source"] for item in raw_news]))
-        save_article("International", tabloid_article, sources_list)
-        
-        print("\n" + "="*40)
-        print(f"SUCCESSFULLY SAVED!")
-        print(f"Headline: {tabloid_article['title']}")
-        print(f"Text Preview: {tabloid_article['body'][:150]}...")
-        print("="*40)
-    else:
-        print("No news found in the political RSS feeds.")
+    sources = [{"source": a["source"], "title": a["title"], "link": a["link"]} for a in raw_news]
+    save_article("Germany", article, sources)
+
+    print("\n" + "=" * 40)
+    print("SUCCESSFULLY SAVED!")
+    print(f"Headline: {article['title']}")
+    print(f"Text Preview: {article['body'][:150]}...")
+    print("=" * 40)
+
+
+if __name__ == "__main__":
+    main()
